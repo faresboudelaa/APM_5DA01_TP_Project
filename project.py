@@ -291,7 +291,6 @@ def aggressive_reward(
     # Normalised field diagonal for distance normalisation
     field_diag = float(np.linalg.norm(_safe_array(env_size)))
 
-    # ── Sparse base (captures, grabs, oob) ────────────────────────────────────
     reward = _base_sparse_reward(agent_id, team, agents, state, prev_state)
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -312,7 +311,7 @@ def aggressive_reward(
 
     if is_tagged:
         reward -= 0.30                  # per-step drain while walking home
-        # Clear loiter history so we don't carry over stale data
+        # Clear history
         _loiter_history.pop(agent_id, None)
         _heading_history.pop(agent_id, None)
         return float(reward)            # skip all other incentives while tagged
@@ -410,16 +409,15 @@ def aggressive_reward(
         if not on_own_side:
             dist_past_scrim = _safe_distance(pos, scrim_mid)
             depth_frac      = min(dist_past_scrim / (0.5 * field_diag), 1.0)
-            reward += 0.02 + 0.04 * depth_frac   # up to +0.06/step deep in enemy half
+            reward += 0.02 + 0.04 * depth_frac   
 
-        # ── Flag proximity bonus ──────────────────────────────────────────────
-        # Graduated bonus for being close to the enemy flag without yet grabbing.
+        # Flag proximity bonus
         if not on_own_side:
             flag_proximity = max(0.0, 1.0 - dist_to_flag / (0.4 * field_diag))
             reward += 0.04 * flag_proximity
 
     # ──────────────────────────────────────────────────────────────────────────
-    # 6. DANGER AWARENESS — untagged defender nearby while on enemy side
+    # 6. DANGER AWARENESS maybe remove?????
     # ──────────────────────────────────────────────────────────────────────────
     DANGER_RADIUS = 3.0 * catch_radius
     if not on_own_side and not has_flag:
@@ -434,7 +432,6 @@ def aggressive_reward(
     # ──────────────────────────────────────────────────────────────────────────
     # 7. CARRYING DANGER — extra urgency while carrying flag near enemy
     # ──────────────────────────────────────────────────────────────────────────
-    # When carrying, being close to an untagged enemy on their side is very dangerous.
     CARRY_DANGER_RADIUS = 4.0 * catch_radius
     if has_flag:
         for opp_agent_idx in opp_agent_inds:
@@ -719,9 +716,7 @@ def defensive_reward(
             reward -= urgency_mult * 0.12 * threat_factor * idle_factor
  
     # ──────────────────────────────────────────────────────────────────────────
-    # 7. FLAG-CHASE MODE — when our flag is in the field, chase the carrier
-    #    This overrides the normal patrol shaping (section 5) and gives a
-    #    stronger signal to pursue the actual flag position.
+    # 7. FLAG-CHASE MODE  
     # ──────────────────────────────────────────────────────────────────────────
  
     if our_flag_taken and prev_state is not None:
@@ -736,10 +731,7 @@ def defensive_reward(
         reward += 0.06 * speed_frac
  
     # ──────────────────────────────────────────────────────────────────────────
-    # 8. POSITIONAL AWARENESS — zone-based shaping when idle & no threat
-    #    When there are no active threats, reward the agent for staying in
-    #    the optimal intercept position (halfway between flag and scrimmage).
-    #    This gives the agent a resting posture between engagements.
+    # 8. POSITIONAL AWARENESS 
     # ──────────────────────────────────────────────────────────────────────────
  
     if num_threats == 0 and not our_flag_taken:
@@ -817,7 +809,7 @@ def build_reward_config(reward_mode: str,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Neural Networks
+#  NN
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _ortho(layer: nn.Linear, gain: float = np.sqrt(2)) -> nn.Linear:
@@ -825,22 +817,15 @@ def _ortho(layer: nn.Linear, gain: float = np.sqrt(2)) -> nn.Linear:
     nn.init.zeros_(layer.bias)
     return layer
 
-
-def _make_mlp(in_dim: int, out_dim: int, hidden: int,
-              out_gain: float = 0.01) -> nn.Sequential:
-    return nn.Sequential(
-        _ortho(nn.Linear(in_dim, hidden)), nn.Tanh(),
-        _ortho(nn.Linear(hidden, hidden)), nn.Tanh(),
-        _ortho(nn.Linear(hidden, out_dim), gain=out_gain),
-    )
-
-
 class Actor(nn.Module):
     """Decentralized policy  pi_theta(a | o_i)  -->  logits (ACT_DIM,).
     Input dimension is always OBS_DIM regardless of team size."""
     def __init__(self,OBS_DIM):
         super().__init__()
-        self.net = _make_mlp(OBS_DIM, ACT_DIM, HIDDEN_SIZE, out_gain=0.01)
+        in_dim= OBS_DIM
+        hidden = OBS_DIM*n_blue
+        out_dim=ACT_DIM
+        self.net = nn.Sequential(_ortho(nn.Linear(in_dim, hidden)), nn.Tanh(),_ortho(nn.Linear(hidden, hidden)), nn.Tanh(),_ortho(nn.Linear(hidden, out_dim), gain=out_gain))
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         return self.net(obs)
@@ -884,7 +869,10 @@ class Critic(nn.Module):
     def __init__(self, n_blue: int,OBS_DIM: int):
         super().__init__()
         global_obs_dim = OBS_DIM * n_blue
-        self.net = _make_mlp(global_obs_dim, 1, HIDDEN_SIZE*n_blue, out_gain=1.0)
+        in_dim= global_obs_dim
+        hidden = in_dim*n_blue
+        out_dim=1
+        self.net = nn.Sequential(_ortho(nn.Linear(in_dim, hidden)), nn.Tanh(),_ortho(nn.Linear(hidden, hidden)), nn.Tanh(),_ortho(nn.Linear(hidden, out_dim), gain=out_gain))
 
     def forward(self, global_obs: torch.Tensor) -> torch.Tensor:
         return self.net(global_obs).squeeze(-1)   # (B,)
@@ -895,9 +883,7 @@ class Critic(nn.Module):
 
 class RolloutBuffer:
     """
-    Stores ROLLOUT_LEN steps x n_blue agents.
-    n_blue and global_obs_dim are set at construction time,
-    so the buffer works for any team size.
+    Simple buffer, Stores ROLLOUT_LEN steps x n_blue agents.
     """
     def __init__(self, n_blue: int, OBS_DIM: int):
         global ROLLOUT_LEN
@@ -953,19 +939,12 @@ class RolloutBuffer:
         return advantages, advantages + self.values
 
     def get_flat_tensors(self, advantages: np.ndarray, returns: np.ndarray) -> dict:
-        """
-        Flatten (T, N, ...) --> (T*N, ...) and move to DEVICE.
-        global_obs is replicated per-agent so every sample carries the full
-        team observation for the centralized critic.
-        """
         TN       = ROLLOUT_LEN * self.n_blue
         adv_flat = advantages.flatten()
         adv_norm = (adv_flat - adv_flat.mean()) / (adv_flat.std() + 1e-8)
 
         def to_t(arr):
             return torch.from_numpy(arr.reshape(TN, *arr.shape[2:])).to(DEVICE)
-
-        # (T, G) --> (T, N, G) --> (T*N, G)
         global_rep = np.repeat(self.global_obs[:, np.newaxis, :], self.n_blue, axis=1)
 
         return dict(
@@ -975,7 +954,6 @@ class RolloutBuffer:
             log_probs  = to_t(self.log_probs),
             advantages = torch.from_numpy(adv_norm.astype(np.float32)).to(DEVICE),
             returns    = to_t(returns),
-            # per-sample agent index in [0, n_blue) for routing to the right actor
             agent_ids  = (torch.arange(self.n_blue, device=DEVICE)
                                .unsqueeze(0).expand(ROLLOUT_LEN, -1)
                                .reshape(-1)),
@@ -983,7 +961,7 @@ class RolloutBuffer:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  MAPPO Trainer
+#  MAPPO 
 # ─────────────────────────────────────────────────────────────────────────────
 
 class MAPPO:
@@ -1010,7 +988,6 @@ class MAPPO:
         else:
             self.actors = {aid: Actor(OBS_DIM).to(DEVICE) for aid in blue_agents}
 
-        # Critic input size scales with team size
         self.critic = Critic(n_blue=self.n_blue, OBS_DIM=self.OBS_DIM).to(DEVICE)
 
         # ── Optimizers ────────────────────────────────────────────────────
@@ -1027,8 +1004,7 @@ class MAPPO:
     @torch.no_grad()
     def select_actions(self, obs_dict: dict) -> tuple:
         """
-        obs_dict : {agent_id: np.ndarray(OBS_DIM,)} for all blue agents.
-
+        obs_dict : {agent_id: np.ndarray(OBS_DIM,)}
         Returns
           actions_dict  : {agent_id: int}
           log_probs_arr : np.ndarray (n_blue,)
@@ -1060,16 +1036,12 @@ class MAPPO:
 
         return actions_dict, log_probs_arr, values, obs_arr, global_obs
 
-    # ── Buffer population ──────────────────────────────────────────────────
-
     def store(self, obs_arr, global_obs, actions_dict, log_probs,
               rewards_dict, values, dones_dict):
         rewards = np.array([rewards_dict.get(a, 0.0)    for a in self.blue_agents], dtype=np.float32)
         dones   = np.array([float(dones_dict.get(a, False)) for a in self.blue_agents], dtype=np.float32)
         actions = np.array([actions_dict[a]              for a in self.blue_agents], dtype=np.int64)
         self.buffer.add(obs_arr, global_obs, actions, log_probs, rewards, values, dones)
-
-    # ── PPO Update ─────────────────────────────────────────────────────────
 
     def update(self, last_obs_dict: dict, last_dones_dict: dict) -> dict:
         """Compute GAE and run N_EPOCHS PPO passes. Returns loss scalars."""
@@ -1120,7 +1092,6 @@ class MAPPO:
                 entropy = torch.zeros(len(mb), device=DEVICE)
 
                 if self.shared_policy:
-                    # Single actor: all samples in one forward pass
                     d       = self.actors[self.blue_agents[0]].dist(mb_obs)
                     new_lp  = d.log_prob(mb_acts)
                     entropy = d.entropy()
@@ -1133,29 +1104,20 @@ class MAPPO:
                         new_lp[mask]  = d.log_prob(mb_acts[mask])
                         entropy[mask] = d.entropy()
 
-                # ── Clipped surrogate objective ───────────────────────
                 ratio   = torch.exp(new_lp - mb_old_lp)
                 pg_loss = -torch.min(
                     ratio * mb_adv,
                     torch.clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * mb_adv,
                 ).mean()
 
-                # ── Centralized value loss ────────────────────────────
                 v_loss = 0.5 * ((self.critic(mb_gobs) - mb_ret) ** 2).mean()
 
-                # ── Combined loss ─────────────────────────────────────
                 loss = pg_loss + VF_COEF * v_loss - ENT_COEF * entropy.mean()
 
                 self.actor_opt.zero_grad()
                 self.critic_opt.zero_grad()
                 loss.backward()
-
-                nn.utils.clip_grad_norm_(
-                    [p for a in set(self.actors.values()) for p in a.parameters()],
-                    MAX_GRAD_NORM,
-                )
-                nn.utils.clip_grad_norm_(self.critic.parameters(), MAX_GRAD_NORM)
-
+              
                 self.actor_opt.step()
                 self.critic_opt.step()
 
@@ -1173,12 +1135,11 @@ class MAPPO:
         )
         
     def change_buffer_size(self, new_size: int):
-        """Change the rollout buffer size at runtime (e.g. for curriculum learning)."""
+        """Change the rollout buffer size"""
         global ROLLOUT_LEN
         ROLLOUT_LEN = new_size
         self.buffer = RolloutBuffer(n_blue=self.n_blue, OBS_DIM=self.OBS_DIM)
 
-    # ── Checkpoint helpers ─────────────────────────────────────────────────
 
     def save(self, path: str):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -1240,7 +1201,7 @@ class MAPPO:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Random opponent policy  (mirrors RandPolicy from the PPO baseline)
+#  Random opponent policy
 # ─────────────────────────────────────────────────────────────────────────────
 
 class RandomOpponent:
@@ -1269,12 +1230,12 @@ class HeuristicOpponent:
         return actions
         
 # ─────────────────────────────────────────────────────────────────────────────
-#  Environment factory
+#  Environment 
 # ─────────────────────────────────────────────────────────────────────────────
 
 def make_env(args, reward_config: dict, normalized = False):
     cfg = config_dict_std.copy()
-    if normalized:
+    if normalized: #normalized states 
         cfg = {**config_dict_std, "normalize_obs": True, "normalize_state": True}
 
     cfg["sim_speedup_factor"] = args.sim_speedup
@@ -1287,7 +1248,7 @@ def make_env(args, reward_config: dict, normalized = False):
         config_dict   = cfg,
         render_mode   = "human" if args.render else None,
         reward_config = reward_config,
-        team_size     = args.team_size,   # <-- dynamic
+        team_size     = args.team_size,   
     )
 
 
@@ -1320,7 +1281,6 @@ def train(args):
     OBS_DIM = get_dims(args.team_size)
     # print(f"Computed OBS_DIM={OBS_DIM} for team_size={args.team_size}")
 
-    # Derive agent lists from team size
     blue_agents, red_agents = make_agent_lists(args.team_size)
 
     reward_config = build_reward_config(args.reward_mode, blue_agents, red_agents)
@@ -1367,9 +1327,8 @@ def train(args):
         for iteration in range(args.iterations):
             iter_start = time.time()
             if iteration % 50 == 0:
-                env.max_time += 100  # <-- optional curriculum: increase episode length over time
-                mappo.change_buffer_size(ROLLOUT_LEN + 10)  # <-- optional curriculum: increase rollout length over time
-            # ── Collect ROLLOUT_LEN environment steps ──────────────────
+                env.max_time += 100  # increase episode length over time
+                mappo.change_buffer_size(ROLLOUT_LEN + 10)  # <-- increase rollout length over time
             has_ever_captured = False
             for _ in range(ROLLOUT_LEN):
                 blue_obs = {a: obs_dict.get(a, np.zeros(OBS_DIM, dtype=np.float32))
@@ -1408,9 +1367,7 @@ def train(args):
                     mean_ret = float(np.mean([ep_rewards[a] for a in blue_agents]))
                     completed_returns.append(mean_ret)
                     ep_rewards = defaultdict(float)
-                    # obs_dict, _ = env.reset()
-                    obs, info = random_reset(env, seed=args.seed)               # reproducible
-
+                    obs, info = env.reset(seed=args.seed)
                     dones        = {a: False for a in blue_agents}
 
             # ── PPO update ─────────────────────────────────────────────
@@ -1457,7 +1414,6 @@ def train(args):
         plt.title("Rewards")
         plt.xlabel("Iteration")
         plt.ylabel("Mean Reward")
-        #save the rewards plot
         plt.savefig(os.path.join(save_root, f"ts{args.team_size}_rewards.png"))
 
         plt.subplot(1, 3, 2)
@@ -1465,7 +1421,6 @@ def train(args):
         plt.title("Policy Loss")
         plt.xlabel("Iteration")
         plt.ylabel("Loss")
-        #save the policy loss plot
         plt.savefig(os.path.join(save_root, f"ts{args.team_size}_pg_loss.png"))
 
         plt.subplot(1, 3, 3)
@@ -1475,11 +1430,6 @@ def train(args):
         plt.ylabel("Loss")
         #save the value loss plot
         plt.savefig(os.path.join(save_root, f"ts{args.team_size}_v_loss.png"))
-
-        # plt.tight_layout()
-        # plt.show()
-
-
     return mappo
 
 
@@ -1532,7 +1482,6 @@ def train_self_play(args):
     print(f"  tagging_cooldown: {args.tagging_cooldown}")
     print(f"  device          : {DEVICE}")
     obs_dict, info = env.reset(seed=args.seed)
-    #print observation space and action space for debugging
     print(f"  Observation space: {env.observation_spaces}")
     print(f"  Action space     : {env.action_spaces}")
     print("=" * 80)
@@ -1666,7 +1615,6 @@ def train_self_play(args):
         plt.title("Rewards")
         plt.xlabel("Iteration")
         plt.ylabel("Mean Reward")
-        #save the rewards plot
         # plt.savefig(os.path.join(save_root, f"ts{args.team_size}_rewards.png"))
 
         plt.subplot(1, 3, 2)
@@ -1757,8 +1705,8 @@ def objective(trial):
     mappo_hist    = []
     # mappo.load(os.path.join(".", "mappo_checkpoints", f"ts{args.team_size}_final", "mappo.pt"))
 
-    # save_root = os.path.join(".", "mappo_checkpoints_2v2_self_play_2")
-    # os.makedirs(save_root, exist_ok=True)
+    save_root = os.path.join(".", "mappo_checkpoints_2v2_self_play_2")
+    os.makedirs(save_root, exist_ok=True)
 
     ep_rewards        = defaultdict(float)
     completed_returns = []
